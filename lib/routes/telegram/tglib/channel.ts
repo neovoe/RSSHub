@@ -1,7 +1,7 @@
 /* eslint-disable no-await-in-loop */
 import type { Context } from 'hono';
 import pMap from 'p-map';
-import { Api, Rich } from 'teleproto';
+import { Api } from 'teleproto';
 import { HTMLParser } from 'teleproto/extensions/html.js';
 import { returnBigInt } from 'teleproto/Helpers.js';
 import { getDisplayName } from 'teleproto/Utils.js';
@@ -203,9 +203,9 @@ export default async function handler(ctx: Context, showInlineButtons: boolean) 
         attachments = []; // emitting these, buffer other ones
 
         const richContent = richContents[index];
-        const richHtml = richContent && renderRichContent(richContent, postUrl, showInlineButtons, (id) => getMessageMediaUrl(ctx.req.url, username!, message.id, ctx.req.header('x-forwarded-prefix'), id));
-        if (richHtml) {
-            description += richHtml;
+        const rich = richContent && renderRichContent(richContent, postUrl, showInlineButtons, (id) => getMessageMediaUrl(ctx.req.url, username!, message.id, ctx.req.header('x-forwarded-prefix'), id));
+        if (rich?.html) {
+            description += rich.html;
         } else if (message.message) {
             description += `<p>${HTMLParser.unparse(message.message, message.entities).replaceAll('\n', '<br/>')}</p>`;
         }
@@ -213,8 +213,7 @@ export default async function handler(ctx: Context, showInlineButtons: boolean) 
         buttonRows = [];
 
         const pubDate = message.date === undefined ? undefined : parseDate(message.date * 1000);
-        const richTitle = richContent && Rich.toPlainText(richContent);
-        const title = (richTitle || message.text).split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
+        const title = rich?.title || message.text.split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
         item.push({
             title,
             description,

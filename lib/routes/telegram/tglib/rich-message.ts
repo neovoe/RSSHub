@@ -1,4 +1,5 @@
 import { load } from 'cheerio';
+import type { AnyNode } from 'domhandler';
 import { Api, Rich } from 'teleproto';
 import { BinaryReader } from 'teleproto/extensions/BinaryReader.js';
 import { LAYER } from 'teleproto/tl';
@@ -82,9 +83,44 @@ function adaptRichNode(node: unknown, postUrl: string): unknown {
     return node;
 }
 
+const titleBlockTags = new Set(['br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'pre', 'footer', 'blockquote', 'li', 'tr', 'th', 'td', 'figcaption', 'summary']);
+type TitleText = Record<'body' | 'figcaption' | 'summary', string[]>;
+
+function collectTitleText(node: AnyNode, text: TitleText, section: keyof TitleText) {
+    if (node.type === 'text') {
+        text[section].push(node.data);
+        return;
+    }
+    if (node.type === 'tag') {
+        const { name, attribs } = node;
+        if (name === 'button' || attribs.class === 'button' || attribs.class === 'buttons') {
+            return;
+        }
+        if (name === 'figcaption' || name === 'summary') {
+            section = name;
+        }
+        if (titleBlockTags.has(name)) {
+            text[section].push('\n');
+        }
+    }
+    if ('children' in node) {
+        for (const child of node.children) {
+            collectTitleText(child, text, section);
+        }
+    }
+}
+
 export function renderRichContent(content: Api.RichMessage, postUrl: string, showButtons: boolean, mediaUrl: (id: string) => string) {
     const blocks = adaptRichNode(content.blocks, postUrl) as Api.TypePageBlock[];
     const $ = load(Rich.toHtml(blocks), {}, false);
+    // Read the text before adding media fallback links and download labels.
+    const titleText: TitleText = { body: [], figcaption: [], summary: [] };
+    collectTitleText($.root().get(0)!, titleText, 'body');
+    const title = Object.values(titleText)
+        .map((parts) => parts.join(''))
+        .join('\n')
+        .split('\n')
+        .find((line) => line.trim());
 
     if (showButtons) {
         $('button').each((_, button) => {
@@ -139,5 +175,5 @@ export function renderRichContent(content: Api.RichMessage, postUrl: string, sho
     });
 
     const html = $.html();
-    return content.rtl && html ? `<div dir="rtl">${html}</div>` : html;
+    return { title, html: content.rtl && html ? `<div dir="rtl">${html}</div>` : html };
 }
