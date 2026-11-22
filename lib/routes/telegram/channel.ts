@@ -15,6 +15,7 @@ import ofetch from '@/utils/ofetch';
 import { fallback, queryToBoolean } from '@/utils/readable-social';
 import { parseDate, parseDuration, toRFC822 } from '@/utils/time';
 
+import { getButtonUrl, renderButton, renderButtonRow } from './inline-buttons';
 import { expandTelegraph } from './telegraph';
 import { renderVideo } from './templates/video';
 import tglibchannel from './tglib/channel';
@@ -77,7 +78,7 @@ export const route: Route = {
 | showFwdFrom            | For forwarded messages, show the forwarding source                    | 0/1/true/false                                     | true         |
 | showFwdFromAuthor      | For forwarded messages, show the author of the forwarding source      | 0/1/true/false                                     | true         |
 | includeTelegraph       | Expand public telegra.ph article links into their full content          | 0/1/true/false                                     | false        |
-| showInlineButtons      | Show inline buttons                                                   | 0/1/true/false                                     | false        |
+| showInlineButtons      | Show inline buttons                                                   | 0/1/true/false                                     | false (public web), true (MTProto) |
 | showMediaTagInTitle    | Show media tags in the title                                          | 0/1/true/false                                     | true         |
 | showMediaTagAsEmoji    | Show media tags as emoji                                              | 0/1/true/false                                     | true         |
 | showHashtagAsHyperlink | Show hashtags as hyperlinks (\`https://t.me/s/channel?q=%23hashtag\`) | 0/1/true/false                                     | true         |
@@ -156,6 +157,9 @@ Due to Telegram restrictions, some channels involving pornography, copyright, an
 MTProto connections can use a SOCKS4/5 \`PROXY_URI\` (for example, \`socks5://127.0.0.1:1080\`) or the dedicated \`TELEGRAM_PROXY_HOST\`, \`TELEGRAM_PROXY_PORT\`, and \`TELEGRAM_PROXY_SECRET\` MTProxy settings, which take precedence. HTTP proxies only apply to the public web feed; use a SOCKS or MTProxy endpoint for authenticated MTProto feeds.
 When MTProto hits a flood wait or gives no response within \`REQUEST_TIMEOUT\`, the route falls back to the public web feed. Other MTProto errors fail the feed. Cloudflare Workers deployments always use the public web feed.
 
+Telegram Rich Messages created with HTML, Markdown, or blocks are rendered in the authenticated MTProto feed. Public feeds can only include the content and buttons Telegram exposes in its web preview.
+URL buttons open their destinations. Actions that require Telegram, such as callbacks and Mini Apps, link to the original post. Set \`showInlineButtons=0\` to hide both inline keyboards and buttons in rich messages. Using only \`showInlineButtons\` keeps MTProto available when configured. Other route parameters use the public web preview.
+
 When a reverse proxy removes a public URL prefix (for example, \`/rss\`), set its \`X-Forwarded-Prefix\` request header to that prefix so Telegram media links include it. When \`ACCESS_KEY\` is set, each media link carries the access \`code\` of its own path, never the requester's \`key\` or \`code\`.
 :::`,
 };
@@ -163,24 +167,26 @@ When a reverse proxy removes a public URL prefix (for example, \`/rss\`), set it
 class MTProtoTimeoutError extends Error {}
 
 // The MTProto client retries its connection forever, so an unreachable Telegram never fails the request on its own
-async function fetchWithMTProto(ctx) {
+async function fetchWithMTProto(ctx, showInlineButtons: boolean) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new MTProtoTimeoutError(`no response within ${config.requestTimeout} ms`)), config.requestTimeout);
     });
     try {
-        return await Promise.race([tglibchannel(ctx), timeout]);
+        return await Promise.race([tglibchannel(ctx, showInlineButtons), timeout]);
     } finally {
         clearTimeout(timer);
     }
 }
 
 async function handler(ctx) {
+    const rawParams = ctx.req.param('routeParams');
+    const buttonOption = rawParams?.match(/^showInlineButtons=(0|1|true|false)$/)?.[1];
     // On Workers, MTProto requests hang or exceed the resource limits while the web preview answers in seconds
-    const useWeb = ctx.req.param('routeParams') || !config.telegram.session || isWorker;
+    const useWeb = (rawParams && buttonOption === undefined) || !config.telegram.session || isWorker;
     if (!useWeb) {
         try {
-            return await fetchWithMTProto(ctx);
+            return await fetchWithMTProto(ctx, queryToBoolean(buttonOption) ?? true);
         } catch (error) {
             if (!(error instanceof errors.FloodWaitError || error instanceof MTProtoTimeoutError)) {
                 throw error;
@@ -190,7 +196,7 @@ async function handler(ctx) {
     }
 
     const username = ctx.req.param('username');
-    let routeParams = ctx.req.param('routeParams');
+    let routeParams = rawParams;
     let showLinkPreview = true;
     let showViaBot = true;
     let showReplyTo = true;
@@ -674,17 +680,27 @@ async function handler(ctx) {
                 const contactHtml = contactNameHtml || contactPhoneHtml ? `<p>${contactNameHtml}${contactName && contactPhone ? ': ' : ''}${contactPhoneHtml}</p>` : '';
 
                 /* inline buttons */
-                let inlineButtons = '';
-                const inlineButtonNodes = $item.find('.tgme_widget_message_inline_button_text');
-                if (showInlineButtons && inlineButtonNodes.length) {
-                    inlineButtons += '<table style="width: 100%"><tbody><tr>';
-                    inlineButtonNodes.each((_, button) => {
-                        const $button = $(button);
-                        const buttonText = $button.text();
-                        inlineButtons += `<td style="border: 2px solid;text-align: center"><b>${buttonText}</b></td>`;
-                    });
-                    inlineButtons += '</tr></tbody></table>';
-                }
+                const postUrl = $item.find('.tgme_widget_message_date').attr('href');
+                const inlineButtons = showInlineButtons
+                    ? $item
+                          .find('.tgme_widget_message_inline_row')
+                          .toArray()
+                          .map((row) =>
+                              renderButtonRow(
+                                  $(row)
+                                      .find('.tgme_widget_message_inline_button')
+                                      .toArray()
+                                      .map((button) => {
+                                          const $button = $(button);
+                                          const href = $button.attr('href');
+                                          const url = href ? getButtonUrl(href, resourceUrl) : getButtonUrl(postUrl);
+                                          const label = $button.find('.tgme_widget_message_inline_button_text').text();
+                                          return renderButton(label, $button.is('[disabled], [aria-disabled="true"]') ? undefined : url);
+                                      })
+                              )
+                          )
+                          .join('')
+                    : '';
 
                 /* unsupported */
                 let unsupportedHtml = '';
@@ -731,7 +747,7 @@ async function handler(ctx) {
                     messageTitle = '';
 
                 if (messageTextObj.length > 0) {
-                    messageHtml = `<p>${messageTextObj.html()}</p>`;
+                    messageHtml = `<div>${messageTextObj.html()}</div>`;
                 }
 
                 let titleCompleteFlag = false;
@@ -780,7 +796,7 @@ async function handler(ctx) {
                     title: messageTitle,
                     description,
                     pubDate,
-                    link: $item.find('.tgme_widget_message_date').attr('href'),
+                    link: postUrl,
                     author: $item.find('.tgme_widget_message_from_author').text(),
 
                     enclosure_url: voiceUrl,

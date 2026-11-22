@@ -1,6 +1,7 @@
 /* eslint-disable no-await-in-loop */
 import type { Context } from 'hono';
-import { Api } from 'teleproto';
+import pMap from 'p-map';
+import { Api, Rich } from 'teleproto';
 import { HTMLParser } from 'teleproto/extensions/html.js';
 import { returnBigInt } from 'teleproto/Helpers.js';
 import { getDisplayName } from 'teleproto/Utils.js';
@@ -11,7 +12,9 @@ import cache from '@/utils/cache';
 import md5 from '@/utils/md5';
 import { parseDate, toRFC822 } from '@/utils/time';
 
+import { renderButton, renderButtonRow } from '../inline-buttons';
 import { getClient, getDocument, getFilename, unwrapMedia } from './client';
+import { getInlineActionUrl, getRichContent, renderRichContent } from './rich-message';
 
 export function getGeoLink(geo: Api.GeoPoint) {
     return `<a href="https://www.google.com/maps/search/?api=1&query=${geo.lat}%2C${geo.long}" target="_blank">Geo LatLon: ${geo.lat}, ${geo.long}</a>`;
@@ -47,12 +50,15 @@ function withSearchParams(src: string, params: Record<string, string>) {
     return url.href;
 }
 
-function getMessageMediaUrl(requestUrl: string, username: string, messageId: number, forwardedPrefix?: string) {
+function getMessageMediaUrl(requestUrl: string, username: string, messageId: number, forwardedPrefix?: string, richMedia?: string) {
     const request = new URL(requestUrl);
     const channelPathIndex = request.pathname.lastIndexOf('/telegram/channel/');
     const prefix = forwardedPrefix ?? (channelPathIndex === -1 ? '' : request.pathname.slice(0, channelPathIndex));
     const url = new URL(request.origin);
     url.pathname = `/telegram/media/${username}/${messageId}`;
+    if (richMedia) {
+        url.pathname += `/${richMedia}`;
+    }
     if (config.accessKey) {
         // The feed is cached and shared by every client allowed to read it, so it must not carry the requester's own
         // key or code; the access code of the media path itself is the same for all of them and only opens that path.
@@ -143,7 +149,7 @@ function humanDuration(seconds: number) {
     return `0:${paddedSeconds}`; // Show only seconds
 }
 
-export default async function handler(ctx: Context) {
+export default async function handler(ctx: Context, showInlineButtons: boolean) {
     const client = await getClient();
     const username = ctx.req.param('username');
 
@@ -160,11 +166,14 @@ export default async function handler(ctx: Context) {
     const entity = await client.getEntity(peer);
 
     let attachments: string[] = [];
+    let buttonRows: string[] = [];
     const messages = await client.getMessages(peer, { limit: 50 });
+    const richContents = await pMap(messages, (message) => (message instanceof Api.Message ? getRichContent(message) : undefined), { concurrency: 4 });
 
     const item: DataItem[] = [];
     for (const [index, message] of messages.entries()) {
         const parts: string[] = [];
+        const postUrl = `https://t.me/${username}/${message.id}`;
         const media = await unwrapMedia(message.media, message.peerId);
         if (message.media instanceof Api.MessageMediaStory && media) {
             // if successfully loaded the story
@@ -179,14 +188,8 @@ export default async function handler(ctx: Context) {
                 parts.push(getMediaLink(src, media));
             }
         }
-        if (message.replyMarkup instanceof Api.ReplyInlineMarkup) {
-            for (const buttonRow of message.replyMarkup.rows) {
-                for (const button of buttonRow.buttons) {
-                    if (button.type instanceof Api.InlineButtonTypeUrl) {
-                        parts.push(`<div><a href="${button.type.url}" target="_blank">${button.text}</a></div>`);
-                    }
-                }
-            }
+        if (showInlineButtons && message.replyMarkup instanceof Api.ReplyInlineMarkup) {
+            buttonRows.unshift(...message.replyMarkup.rows.map((row) => renderButtonRow(row.buttons.map((button) => renderButton(button.text, getInlineActionUrl(button.type, postUrl))))));
         }
         attachments.unshift(...parts);
         if (message.groupedId && messages[index + 1]?.groupedId?.eq(message.groupedId)) {
@@ -199,12 +202,19 @@ export default async function handler(ctx: Context) {
         let description = attachments.join('<br/>\n');
         attachments = []; // emitting these, buffer other ones
 
-        if (message.message) {
+        const richContent = richContents[index];
+        const richHtml = richContent && renderRichContent(richContent, postUrl, showInlineButtons, (id) => getMessageMediaUrl(ctx.req.url, username!, message.id, ctx.req.header('x-forwarded-prefix'), id));
+        if (richHtml) {
+            description += richHtml;
+        } else if (message.message) {
             description += `<p>${HTMLParser.unparse(message.message, message.entities).replaceAll('\n', '<br/>')}</p>`;
         }
+        description += buttonRows.join('');
+        buttonRows = [];
 
         const pubDate = message.date === undefined ? undefined : parseDate(message.date * 1000);
-        const title = message.text.split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
+        const richTitle = richContent && Rich.toPlainText(richContent);
+        const title = (richTitle || message.text).split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
         item.push({
             title,
             description,

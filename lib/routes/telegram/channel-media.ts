@@ -12,6 +12,7 @@ import cacheModule from '@/utils/cache/index';
 import { isWorker } from '@/utils/is-worker';
 
 import { getClient, getDocument, getFilename, unwrapMedia } from './tglib/client';
+import { getRichContent } from './tglib/rich-message';
 
 /**
  * https://core.telegram.org/api/files#stripped-thumbnails
@@ -186,10 +187,10 @@ function streamResponse(c: Context, bodyIter: AsyncGenerator<Buffer>) {
     });
 }
 export const route: Route = {
-    path: '/media/:entityName/:messageId',
+    path: '/media/:entityName/:messageId/:richMedia?',
     categories: ['social-media'],
     example: '/telegram/media/telegram/1233',
-    parameters: { entityName: 'entity name', messageId: 'message id' },
+    parameters: { entityName: 'entity name', messageId: 'message id', richMedia: 'optional photo or document reference within a rich message' },
     features: {
         requireConfig: [
             {
@@ -250,8 +251,11 @@ export async function handleMedia(media: Api.TypeMessageMedia, client: TelegramC
 }
 async function handler(ctx: Context) {
     await configureMiddlewares(ctx);
+    const { entityName, messageId, richMedia } = ctx.req.param();
+    if (richMedia && !/^(?:photo|document)--?\d+$/.test(richMedia)) {
+        throw new InvalidParameterError('Expected a rich message media reference in the form photo-ID or document-ID.');
+    }
     const client = await getClient();
-    const { entityName, messageId } = ctx.req.param();
     const entity = await client.getInputEntity(entityName);
     // only channel posts are served
     if (!(entity instanceof Api.InputPeerChannel)) {
@@ -260,7 +264,20 @@ async function handler(ctx: Context) {
     const msgs = await client.getMessages(entity, {
         ids: [Number(messageId)],
     });
-    const media = await unwrapMedia(msgs[0]?.media);
+    const message = msgs[0];
+    let media: Api.TypeMessageMedia | undefined;
+    if (richMedia && message instanceof Api.Message) {
+        const content = await getRichContent(message);
+        const photo = content?.photos.find((photo) => photo instanceof Api.Photo && `photo-${photo.id}` === richMedia);
+        const document = content?.documents.find((document) => document instanceof Api.Document && `document-${document.id}` === richMedia);
+        if (photo) {
+            media = new Api.MessageMediaPhoto({ photo });
+        } else if (document) {
+            media = new Api.MessageMediaDocument({ document });
+        }
+    } else if (!richMedia) {
+        media = await unwrapMedia(message?.media);
+    }
     if (!media) {
         return ctx.text('Unknown media', 404);
     }
