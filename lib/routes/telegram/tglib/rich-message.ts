@@ -32,7 +32,7 @@ export async function getRichContent(message: Api.Message): Promise<Api.RichMess
 
 export function getInlineActionUrl(type: Api.TypeInlineButtonType, postUrl: string) {
     if (type instanceof Api.InlineButtonTypeUrl) {
-        return getButtonUrl(type.url);
+        return getButtonUrl(type.url) ?? postUrl;
     }
     if (type instanceof Api.InlineButtonTypeUserProfile) {
         return `tg://user?id=${type.userId}`;

@@ -158,7 +158,7 @@ MTProto connections can use a SOCKS4/5 \`PROXY_URI\` (for example, \`socks5://12
 When MTProto hits a flood wait or gives no response within \`REQUEST_TIMEOUT\`, the route falls back to the public web feed. Other MTProto errors fail the feed. Cloudflare Workers deployments always use the public web feed.
 
 Telegram Rich Messages created with HTML, Markdown, or blocks are rendered in the authenticated MTProto feed. Public feeds can only include the content and buttons Telegram exposes in its web preview.
-URL buttons open their destinations. Actions that require Telegram, such as callbacks and Mini Apps, link to the original post. Set \`showInlineButtons=0\` to hide both inline keyboards and buttons in rich messages. Using only \`showInlineButtons\` keeps MTProto available when configured. Other route parameters use the public web preview.
+URL buttons open their destinations. Bot start and text draft links use their HTTPS equivalents when available. Actions such as callbacks and Mini Apps, and buttons without a usable URL in the public preview, link to the original post. Set \`showInlineButtons=0\` to hide both inline keyboards and buttons in rich messages. Using only \`showInlineButtons\` keeps MTProto available when configured. Other route parameters use the public web preview.
 
 When a reverse proxy removes a public URL prefix (for example, \`/rss\`), set its \`X-Forwarded-Prefix\` request header to that prefix so Telegram media links include it. When \`ACCESS_KEY\` is set, each media link carries the access \`code\` of its own path, never the requester's \`key\` or \`code\`.
 :::`,
@@ -692,8 +692,7 @@ async function handler(ctx) {
                                       .toArray()
                                       .map((button) => {
                                           const $button = $(button);
-                                          const href = $button.attr('href');
-                                          const url = href ? getButtonUrl(href, resourceUrl) : getButtonUrl(postUrl);
+                                          const url = getButtonUrl($button.attr('href'), resourceUrl) ?? getButtonUrl(postUrl, resourceUrl);
                                           const label = $button.find('.tgme_widget_message_inline_button_text').text();
                                           return renderButton(label, $button.is('[disabled], [aria-disabled="true"]') ? undefined : url);
                                       })
