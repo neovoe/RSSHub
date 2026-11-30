@@ -9,7 +9,7 @@ import { getDisplayName } from 'teleproto/Utils.js';
 import { config } from '@/config';
 import type { DataItem } from '@/types';
 import cache from '@/utils/cache';
-import md5 from '@/utils/md5';
+import { md5 } from '@/utils/hash';
 import { parseDate, toRFC822 } from '@/utils/time';
 
 import { renderButton, renderButtonRow } from '../inline-buttons';
@@ -212,7 +212,7 @@ export default async function handler(ctx: Context, showInlineButtons: boolean) 
         description += buttonRows.join('');
         buttonRows = [];
 
-        const pubDate = message.date === undefined ? undefined : parseDate(message.date * 1000);
+        const pubDate = parseDate(message.date * 1000);
         const title = rich?.title || message.text.split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
         item.push({
             title,

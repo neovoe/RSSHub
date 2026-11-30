@@ -4,6 +4,7 @@ import type { Element } from 'domhandler';
 import type { Context } from 'hono';
 import pMap from 'p-map';
 
+import { renderYoutube } from '@/routes/youtube/utils';
 import type { Data, Route } from '@/types';
 import { ViewType } from '@/types';
 import cache from '@/utils/cache';
@@ -19,13 +20,8 @@ const BODY_SELECTOR = 'article .rich-text-blog > .typography';
 const DEFAULT_LIMIT = 20;
 const DETAIL_CONCURRENCY = 5;
 
-interface VideoSource {
-    src: string;
-    type: string;
-}
-
 function httpsUrl(value: string) {
-    if (!value.trim()) {
+    if (!value) {
         return;
     }
     const url = URL.parse(value, SITE_URL);
@@ -109,9 +105,9 @@ function restoreTables($: CheerioAPI, body: Cheerio<Element>) {
     }
 }
 
-function videoSources($: CheerioAPI) {
-    // The article's player props are serialized in the Next.js Flight stream.
-    const stream = $('script')
+function externalVideoSources($: CheerioAPI) {
+    // The embedded player props are serialized in the Next.js Flight stream.
+    const stream = $('script:contains("self.__next_f.push")')
         .toArray()
         .flatMap((element) =>
             Array.from(
@@ -122,7 +118,7 @@ function videoSources($: CheerioAPI) {
             )
         )
         .join('');
-    return Array.from(stream.matchAll(/"ratio":"[^"]+","src":("(?:\\.|[^"\\])*"|\[[^\]\n]*\]),"withBorder":[^,\n]+,"withPlayButtonLabels":/g), (match) => JSON.parse(match[1]) as string | VideoSource[]);
+    return Array.from(stream.matchAll(/"src":("(?:\\.|[^"\\])*"),"withBorder":[^,\n]+,"withPlayButtonLabels":/g), (match) => JSON.parse(match[1]) as string);
 }
 
 function externalVideo(source: string) {
@@ -133,21 +129,16 @@ function externalVideo(source: string) {
         return renderEmbed(`https://player.vimeo.com/video${url.pathname}`, url.href);
     }
     if (url?.hostname === 'youtu.be' && shortYoutubeId.test(url.pathname)) {
-        return renderEmbed(`https://www.youtube-nocookie.com/embed${url.pathname}`, url.href);
+        return renderYoutube(true, url.pathname.slice(1));
     }
 }
 
-function playerMarkup(source: string | VideoSource[], rawPoster: string | undefined) {
-    if (typeof source === 'string') {
-        return externalVideo(source);
-    }
-    const mp4 = source.find((item) => item.type === 'video/mp4');
-    const src = publisherAsset(mp4?.src ?? '');
+function hostedVideo(player: Cheerio<Element>) {
+    const src = publisherAsset(player.find('source[type="video/mp4"]').attr('src') ?? '');
     if (!src) {
         return;
     }
-    const poster = rawPoster ? imageUrl(rawPoster) : undefined;
-    return renderVideo(src, poster);
+    return renderVideo(src, imageUrl(player.find('img').attr('src') ?? ''));
 }
 
 function restoreVideos($: CheerioAPI, body: Cheerio<Element>, link: string) {
@@ -155,14 +146,14 @@ function restoreVideos($: CheerioAPI, body: Cheerio<Element>, link: string) {
     if (!placeholders.length) {
         return;
     }
-    const sources = videoSources($);
-    if (placeholders.length !== sources.length) {
+    const sources = externalVideoSources($);
+    const externalCount = placeholders.filter((element) => !$(element).find('video').length).length;
+    if (externalCount !== sources.length) {
         throw new Error(`ElevenLabs blog video data did not match the article: ${link}`);
     }
-    for (const [index, element] of placeholders.entries()) {
+    for (const element of placeholders) {
         const placeholder = $(element);
-        const rawPoster = placeholder.find('img').first().attr('src');
-        const markup = playerMarkup(sources[index], rawPoster);
+        const markup = placeholder.find('video').length ? hostedVideo(placeholder) : externalVideo(sources.shift()!);
         if (!markup) {
             throw new Error(`ElevenLabs blog video source was unsupported: ${link}`);
         }
@@ -189,20 +180,20 @@ function normalizeMedia($: CheerioAPI, body: Cheerio<Element>) {
 
 const fetchDetail = (link: string) =>
     cache.tryGet(`elevenlabs:blog:${link}`, async () => {
-        const html = await ofetch(link, { responseType: 'text', retry: 1, timeout: 10000 });
+        const html = await ofetch(link, { retry: 1, timeout: 10000 });
         const $ = load(html);
-        const body = $(BODY_SELECTOR).first();
+        const body = $(BODY_SELECTOR);
         if (!body.length) {
             throw new Error(`ElevenLabs blog article body was missing: ${link}`);
         }
         restoreFaq($, body);
         restoreVideos($, body, link);
         normalizeMedia($, body);
-        body.find('script, style, noscript, template, button, svg[aria-hidden="true"]').remove();
+        body.find('button, svg[aria-hidden="true"]').remove();
         restoreTables($, body);
         const cover = imageUrl($('meta[property="og:image"]').attr('content') ?? '');
-        const image = cover && cover !== `${SITE_URL}/cover.png` ? cover : body.find('img').first().attr('src');
-        return { description: body.html() ?? '', image };
+        const image = cover && cover !== `${SITE_URL}/cover.png` ? cover : body.find('img').attr('src');
+        return { description: body.html(), image };
     });
 
 async function handler(ctx: Context): Promise<Data> {
@@ -212,9 +203,8 @@ async function handler(ctx: Context): Promise<Data> {
         .toArray()
         .map((element) => readEntry($, element))
         .filter((entry) => entry !== undefined);
-    const uniqueEntries = new Map(entries.map((entry) => [entry.link, entry])).values().toArray();
     const item = await pMap(
-        uniqueEntries.slice(0, getRouteLimit(ctx, DEFAULT_LIMIT)),
+        entries.slice(0, getRouteLimit(ctx, DEFAULT_LIMIT)),
         async (entry) => {
             const detail = await fetchDetail(entry.link);
             return { ...entry, ...detail };
