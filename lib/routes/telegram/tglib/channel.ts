@@ -164,9 +164,14 @@ export default async function handler(ctx: Context, showInlineButtons: boolean) 
     const peer = new Api.InputPeerChannel(peerData);
 
     const entity = await client.getEntity(peer);
+    // The web preview uses the channel's primary username, including its original casing.
+    const primaryUsername = entity instanceof Api.Channel ? (entity.username ?? entity.usernames?.find((name) => name.active)?.username) : undefined;
 
     let attachments: string[] = [];
     let buttonRows: string[] = [];
+    let captions: string[] = [];
+    let titleText = '';
+    let richTitle = '';
     const messages = await client.getMessages(peer, { limit: 50 });
     const richContents = await pMap(messages, (message) => (message instanceof Api.Message ? getRichContent(message) : undefined), { concurrency: 4 });
 
@@ -192,6 +197,20 @@ export default async function handler(ctx: Context, showInlineButtons: boolean) 
             buttonRows.unshift(...message.replyMarkup.rows.map((row) => renderButtonRow(row.buttons.map((button) => renderButton(button.text, getInlineActionUrl(button.type, postUrl))))));
         }
         attachments.unshift(...parts);
+        // Messages arrive newest first. Collect every album caption and prefer the earliest title of each kind.
+        const richContent = richContents[index];
+        const rich = richContent && renderRichContent(richContent, postUrl, showInlineButtons, (id) => getMessageMediaUrl(ctx.req.url, username!, message.id, ctx.req.header('x-forwarded-prefix'), id));
+        if (rich?.html) {
+            captions.unshift(rich.html);
+        } else if (message.message) {
+            captions.unshift(`<p>${HTMLParser.unparse(message.message, message.entities).replaceAll('\n', '<br/>')}</p>`);
+        }
+        if (message.message) {
+            titleText = message.text;
+        }
+        if (rich?.title) {
+            richTitle = rich.title;
+        }
         if (message.groupedId && messages[index + 1]?.groupedId?.eq(message.groupedId)) {
             continue;
         }
@@ -202,23 +221,22 @@ export default async function handler(ctx: Context, showInlineButtons: boolean) 
         let description = attachments.join('<br/>\n');
         attachments = []; // emitting these, buffer other ones
 
-        const richContent = richContents[index];
-        const rich = richContent && renderRichContent(richContent, postUrl, showInlineButtons, (id) => getMessageMediaUrl(ctx.req.url, username!, message.id, ctx.req.header('x-forwarded-prefix'), id));
-        if (rich?.html) {
-            description += rich.html;
-        } else if (message.message) {
-            description += `<p>${HTMLParser.unparse(message.message, message.entities).replaceAll('\n', '<br/>')}</p>`;
-        }
+        // some senders repeat the same caption on every message of an album
+        description += [...new Set(captions)].join('');
+        captions = [];
         description += buttonRows.join('');
         buttonRows = [];
 
         const pubDate = parseDate(message.date * 1000);
-        const title = rich?.title || message.text.split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
+        const title = richTitle || titleText.split('\n', 1)[0] || (pubDate && toRFC822(pubDate)) || '';
+        titleText = '';
+        richTitle = '';
         item.push({
             title,
             description,
             pubDate,
             link: `https://t.me/s/${username}/${message.id}`,
+            guid: primaryUsername ? `https://t.me/${primaryUsername}/${message.id}` : undefined,
             author: getDisplayName(message.sender ?? entity),
         });
     }
